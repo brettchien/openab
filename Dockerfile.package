@@ -8,8 +8,8 @@
 
 # Pinned so the shipped Node.js version is explicit; bump it on Node security
 # releases. Nightly passes just the major (22 / 24) to float to the latest.
-ARG NODE22_VERSION=22.23.5
-ARG NODE24_VERSION=24.22.3
+ARG NODE22_VERSION=22.24.0
+ARG NODE24_VERSION=24.24.0
 
 # =============================================================================
 # Stage: bins — pre-built binaries passed in via build context
@@ -50,13 +50,13 @@ RUN curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg \
 # Target: kiro (default)
 # =============================================================================
 FROM base-debian AS kiro
-ARG KIRO_CLI_VERSION=2.25.0
+ARG KIRO_CLI_VERSION=3.5.0
 # Optional immutable content identifiers for the nightly `latest` path. Release
 # and pre-beta builds leave these empty and retain their pinned SHA256 checks.
 ARG KIRO_ETAG_AMD64=
 ARG KIRO_ETAG_ARM64=
-ARG KIRO_SHA256_AMD64=3e924de9697717b99891bb5f7d2a4bd9c768b8bfa1c498b35b3d242948512984
-ARG KIRO_SHA256_ARM64=cc8a2df90cd354b569b81ed4653db4796c86a69866568b4eb7fa7906afc95309
+ARG KIRO_SHA256_AMD64=7f9bb76921f477125629619450d5942e160942aba9dd8cdc4a66f7678a20c56d
+ARG KIRO_SHA256_ARM64=ed45f387bca9356d1e767022a7cb504c3fbda20d3881c55c7d771877335ceec0
 RUN ARCH=$(dpkg --print-architecture) && \
     if [ "$ARCH" = "arm64" ]; then \
       URL="https://prod.download.cli.kiro.dev/stable/${KIRO_CLI_VERSION}/kirocli-aarch64-linux.zip"; \
@@ -103,7 +103,6 @@ FROM base-node AS claude
 ARG CLAUDE_AGENT_ACP_VERSION=0.84.0
 ARG CLAUDE_CODE_VERSION=2.1.284
 RUN npm install -g @agentclientprotocol/claude-agent-acp@${CLAUDE_AGENT_ACP_VERSION} @anthropic-ai/claude-code@${CLAUDE_CODE_VERSION} --retry 3
-ENV CLAUDE_CODE_EXECUTABLE=/usr/local/bin/claude
 ENV HOME=/home/node
 WORKDIR /home/node
 COPY --from=bins --chown=node:node /openab /usr/local/bin/openab
@@ -120,7 +119,7 @@ CMD ["openab", "run", "-c", "/etc/openab/config.toml"]
 # Target: codex
 # =============================================================================
 FROM base-node AS codex
-ARG CODEX_ACP_VERSION=2.0.0
+ARG CODEX_ACP_VERSION=2.7.0
 ARG CODEX_VERSION=0.166.0
 RUN npm install -g @agentclientprotocol/codex-acp@${CODEX_ACP_VERSION} @openai/codex@${CODEX_VERSION} --fetch-retries=3
 ENV HOME=/home/node
@@ -265,7 +264,7 @@ CMD ["openab", "run", "-c", "/etc/openab/config.toml"]
 # Target: mimocode
 # =============================================================================
 FROM base-node AS mimocode
-ARG MIMOCODE_VERSION=0.1.16
+ARG MIMOCODE_VERSION=0.1.17
 RUN npm install -g @mimo-ai/cli@${MIMOCODE_VERSION} --retry 3
 ENV HOME=/home/node
 WORKDIR /home/node
@@ -301,9 +300,9 @@ CMD ["openab", "run", "-c", "/etc/openab/config.toml"]
 # Target: devin
 # =============================================================================
 FROM base-debian AS devin
-ARG DEVIN_VERSION=3000.11.3
-ARG DEVIN_SHA256_AMD64=83b3b113c01bf2a3e9e100db08d77e6b086806a7754f091e20831bdfe215157e
-ARG DEVIN_SHA256_ARM64=21a2d7a8dea67987067cde7eb3fe7193a48daa8f8c3d50d414c603c4a2b67f15
+ARG DEVIN_VERSION=3000.14.30821
+ARG DEVIN_SHA256_AMD64=4dc43e3e4388bace60fe2aa8010cbb399402e724892d7175845b1cdef00e7ddb
+ARG DEVIN_SHA256_ARM64=3deb8af6b026060e975ed371936e139818020e5dc5abbcba07cde039f473a5a5
 ARG TARGETPLATFORM
 RUN set -eux; \
     case "${TARGETPLATFORM:-linux/amd64}" in \
@@ -367,8 +366,10 @@ RUN mkdir -p /home/agent/.agy && chown -R agent:agent /home/agent
 USER agent
 HEALTHCHECK --interval=30s --timeout=5s --retries=3 \
   CMD pgrep -x openab || exit 1
-ENV OPENAB_AGENT_COMMAND="agy-acp"
-ENV OPENAB_AGENT_AUTH_COMMAND="agy auth"
+ARG AGY_AGENT_COMMAND=agy-acp
+ARG AGY_AGENT_AUTH_COMMAND="agy auth"
+ENV OPENAB_AGENT_COMMAND="${AGY_AGENT_COMMAND}"
+ENV OPENAB_AGENT_AUTH_COMMAND="${AGY_AGENT_AUTH_COMMAND}"
 ENTRYPOINT ["tini", "--"]
 CMD ["openab", "run", "-c", "/etc/openab/config.toml"]
 
