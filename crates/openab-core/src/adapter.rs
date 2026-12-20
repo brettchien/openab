@@ -5,8 +5,8 @@ use std::sync::Arc;
 use tracing::{error, warn};
 
 use crate::acp::{
-    classify_notification, parse_turn_result, AcpEvent, ContentBlock, SessionPool, ToolIdentity,
-    TurnResult,
+    classify_notification, is_foreign_session_update, parse_turn_result, AcpEvent, ContentBlock,
+    SessionPool, ToolIdentity, TurnResult,
 };
 use crate::config::{ReactionsConfig, ToolDisplay};
 use crate::error_display::{format_coded_error, format_user_error};
@@ -276,6 +276,48 @@ impl std::hash::Hash for ChannelRef {
         self.channel_id.hash(state);
         self.thread_id.hash(state);
         self.parent_id.hash(state);
+    }
+}
+
+/// Return the platform-local conversation identifier (the suffix after `<platform>:`)
+/// used for session pool keys and dispatcher routing keys.
+///
+/// For Telegram threads (`thread_id = Some(tid)`), Telegram's `message_thread_id` is
+/// only unique within a single chat, so `channel_id` (`chat_id`) is included as
+/// `<chat_id>:<message_thread_id>`. Non-thread Telegram messages and all other
+/// platforms keep `<thread_id>` when present, otherwise `<channel_id>`.
+pub fn conversation_id<'a>(
+    platform: &str,
+    channel_id: &'a str,
+    thread_id: Option<&'a str>,
+) -> std::borrow::Cow<'a, str> {
+    match (platform, thread_id) {
+        ("telegram", Some(tid)) => std::borrow::Cow::Owned(format!("{channel_id}:{tid}")),
+        (_, Some(tid)) => std::borrow::Cow::Borrowed(tid),
+        (_, None) => std::borrow::Cow::Borrowed(channel_id),
+    }
+}
+
+/// Build the canonical session pool key (`<platform>:<conversation_id>`) for a
+/// channel or thread.
+///
+/// Every pool-key construction site (`AdapterRouter::handle_message`,
+/// `Dispatcher::session_key`, and gateway slash-command handlers) uses this helper
+/// so key formats stay consistent across paths.
+pub fn session_pool_key(platform: &str, channel_id: &str, thread_id: Option<&str>) -> String {
+    let conv = conversation_id(platform, channel_id, thread_id);
+    format!("{platform}:{conv}")
+}
+
+impl ChannelRef {
+    /// Return the platform-local conversation identifier for this channel or thread.
+    pub fn conversation_id(&self) -> std::borrow::Cow<'_, str> {
+        conversation_id(&self.platform, &self.channel_id, self.thread_id.as_deref())
+    }
+
+    /// Return the canonical session pool key (`<platform>:<conversation_id>`).
+    pub fn pool_key(&self) -> String {
+        session_pool_key(&self.platform, &self.channel_id, self.thread_id.as_deref())
     }
 }
 
@@ -576,6 +618,10 @@ pub struct AdapterRouter {
     /// [`AdapterRouter::with_trust`]; empty default = deny-all per platform
     /// (only consulted by paths wired to the gate — currently the gateway path).
     trust: crate::trust::PlatformTrustConfigs,
+    /// Set only when `[agent].session_new_meta` enables Kiro workflows. Turns on
+    /// the step-session frame filter and, unless `tail_max` is zero, the relay
+    /// of late workflow output. `None` = legacy behaviour.
+    workflow_relay: Option<crate::workflow_tail::WorkflowRelayConfig>,
 }
 
 impl AdapterRouter {
@@ -606,7 +652,16 @@ impl AdapterRouter {
             workspace_aliases,
             bot_home,
             trust: crate::trust::PlatformTrustConfigs::default(),
+            workflow_relay: None,
         }
+    }
+
+    /// Enable Kiro workflow handling (builder style, before `Arc`-wrapping):
+    /// drop `session/update` frames of other sessions and relay late workflow
+    /// output. Only call when workflows are enabled in `session/new` meta.
+    pub fn with_workflow_relay(mut self, cfg: crate::workflow_tail::WorkflowRelayConfig) -> Self {
+        self.workflow_relay = Some(cfg);
+        self
     }
 
     /// Attach the per-platform trust registry (builder style, before `Arc`-wrapping).
@@ -699,14 +754,7 @@ impl AdapterRouter {
         let content_blocks =
             Self::pack_arrival_event(&ctx.sender_json, &ctx.prompt, ctx.extra_blocks);
 
-        let thread_key = format!(
-            "{}:{}",
-            adapter.platform(),
-            ctx.thread_channel
-                .thread_id
-                .as_deref()
-                .unwrap_or(&ctx.thread_channel.channel_id)
-        );
+        let thread_key = ctx.thread_channel.pool_key();
 
         if let Err(e) = self.pool.get_or_create(&thread_key, None).await {
             let msg = format_user_error(&e.to_string());
@@ -845,6 +893,7 @@ impl AdapterRouter {
         let platform_is_acp = thread_channel.platform == "acp";
         let prompt_hard_timeout = self.prompt_hard_timeout;
         let liveness_check_interval = self.liveness_check_interval;
+        let relay = self.workflow_relay;
 
         self.pool
             .with_connection(thread_key, |conn| {
@@ -854,6 +903,13 @@ impl AdapterRouter {
                     conn.session_reset = false;
 
                     let (mut rx, request_id) = conn.session_prompt(content_blocks).await?;
+                    // This prompt cancelled the previous turn's tail (see
+                    // `session_prompt`). Let its final post, if any, land before this reply.
+                    if let Some(done) = conn.tail_done.take() {
+                        crate::workflow_tail::wait_for_previous_tail(done).await;
+                    }
+                    let parent_sid = conn.acp_session_id.clone();
+                    let mut wf_state = crate::workflow_tail::TurnWorkflowState::default();
                     if assistant_status {
                         let _ = adapter.set_status(&thread_channel, "Thinking…").await;
                     } else {
@@ -1003,6 +1059,15 @@ impl AdapterRouter {
                                 turn_result = parse_turn_result(result);
                             }
                             break;
+                        }
+
+                        if let (Some(_), Some(sid)) = (relay, parent_sid.as_deref()) {
+                            // Workflow step sessions share this agent process; their
+                            // frames must not reach the parent's reply.
+                            if is_foreign_session_update(&notification, sid) {
+                                continue;
+                            }
+                            wf_state.observe(&notification, sid);
                         }
 
                         if let Some(event) = classify_notification(&notification) {
@@ -1202,7 +1267,64 @@ impl AdapterRouter {
                         }
                     }
 
-                    conn.prompt_done().await;
+                    // Late workflow output: keep the subscriber and hand the
+                    // receiver to a detached tail after the reply is delivered.
+                    let tail_cfg = relay.filter(|c| {
+                        !c.tail_max.is_zero()
+                            && response_error.is_none()
+                            && !platform_is_acp
+                            && wf_state.armed()
+                    });
+                    let tail_started = tokio::time::Instant::now();
+                    // Hand the receiver to the tail right away so it drains
+                    // frames while the original reply is finalized; it posts
+                    // only after `gate_tx` fires below.
+                    let tail_rx = if tail_cfg.is_some() {
+                        Some(conn.prompt_done_keep_subscriber(&mut rx).await)
+                    } else {
+                        conn.prompt_done().await;
+                        None
+                    };
+                    let mut gate_tx = None;
+                    if let (Some(cfg), Some(rx), Some(sid)) = (tail_cfg, tail_rx, parent_sid) {
+                        let (g_tx, gate_rx) = tokio::sync::oneshot::channel::<()>();
+                        gate_tx = Some(g_tx);
+                        // Dropping `cancel_tx` (next prompt or connection teardown) cancels the tail.
+                        let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel::<()>();
+                        conn.tail_cancel = Some(cancel_tx);
+                        let tail_adapter = adapter.clone();
+                        let tail_channel = thread_channel.clone();
+                        conn.tail_done = Some(crate::workflow_tail::spawn_tail(
+                            rx,
+                            sid,
+                            std::mem::take(&mut wf_state).into_open(),
+                            cfg,
+                            tail_started,
+                            crate::workflow_tail::TailControl {
+                                gate: gate_rx,
+                                cancel: cancel_rx,
+                            },
+                            move |text| {
+                                let adapter = tail_adapter.clone();
+                                let channel = tail_channel.clone();
+                                async move {
+                                    let text = format!("_Workflow update:_\n\n{text}");
+                                    let chunks = crate::workflow_tail::limit_flush_messages(
+                                        format::split_message(&text, message_limit),
+                                        crate::workflow_tail::MAX_FLUSH_MESSAGES,
+                                        crate::workflow_tail::TRUNCATED_NOTE,
+                                    );
+                                    for chunk in chunks {
+                                        if let Err(e) = adapter.send_message(&channel, &chunk).await
+                                        {
+                                            warn!(error = ?e, "workflow tail delivery failed");
+                                            break;
+                                        }
+                                    }
+                                }
+                            },
+                        ));
+                    }
                     // Stop the cosmetic edit loop and let any in-flight edit
                     // finish before the authoritative finalize write, so in the
                     // normal case a stale preview does not overwrite it. Dropping
@@ -1464,6 +1586,11 @@ impl AdapterRouter {
                             }
                             first = false;
                         }
+                    }
+
+                    // Original reply is out: let the tail start posting.
+                    if let Some(g) = gate_tx.take() {
+                        let _ = g.send(());
                     }
 
                     if delivery_failed {
@@ -3016,6 +3143,7 @@ done
             .collect(),
             inherit_env: vec![],
             command_explicit: true,
+            session_new_meta: None,
         };
         let pool = Arc::new(SessionPool::new(
             agent_cfg,
@@ -3400,5 +3528,59 @@ mod cosmetic_edit_tests {
         adapter.release.notify_one();
         tokio::time::sleep(Duration::from_secs(10)).await;
         assert!(adapter.edits().is_empty());
+    }
+
+    #[test]
+    fn telegram_thread_pool_keys_include_chat_id_and_stay_distinct_across_groups() {
+        let group_a = ChannelRef {
+            platform: "telegram".into(),
+            channel_id: "-1001111111111".into(),
+            thread_id: Some("42".into()),
+            parent_id: None,
+            origin_event_id: None,
+        };
+        let group_b = ChannelRef {
+            platform: "telegram".into(),
+            channel_id: "-1002222222222".into(),
+            thread_id: Some("42".into()),
+            parent_id: None,
+            origin_event_id: None,
+        };
+        assert_eq!(group_a.pool_key(), "telegram:-1001111111111:42");
+        assert_eq!(group_b.pool_key(), "telegram:-1002222222222:42");
+        assert_ne!(group_a.pool_key(), group_b.pool_key());
+
+        // Non-thread Telegram group and DM keep telegram:<chat_id>.
+        let non_thread_group = ChannelRef {
+            platform: "telegram".into(),
+            channel_id: "-1001111111111".into(),
+            thread_id: None,
+            parent_id: None,
+            origin_event_id: None,
+        };
+        let dm = ChannelRef {
+            platform: "telegram".into(),
+            channel_id: "5123456789".into(),
+            thread_id: None,
+            parent_id: None,
+            origin_event_id: None,
+        };
+        assert_eq!(non_thread_group.pool_key(), "telegram:-1001111111111");
+        assert_eq!(dm.pool_key(), "telegram:5123456789");
+
+        // Other platforms keep <platform>:<thread_id> or <platform>:<channel_id>.
+        assert_eq!(
+            session_pool_key("slack", "C123", Some("1700000000.123456")),
+            "slack:1700000000.123456"
+        );
+        assert_eq!(
+            session_pool_key("feishu", "oc_1", Some("om_root")),
+            "feishu:om_root"
+        );
+        assert_eq!(
+            session_pool_key("googlechat", "spaces/S1", Some("spaces/S1/threads/T1")),
+            "googlechat:spaces/S1/threads/T1"
+        );
+        assert_eq!(session_pool_key("discord", "999", None), "discord:999");
     }
 }
