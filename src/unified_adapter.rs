@@ -1,7 +1,7 @@
 //! UnifiedGatewayAdapter — routes ChatAdapter calls through in-process gateway
 //! platform adapters based on the ChannelRef.platform field.
 
-use anyhow::{anyhow, Result};
+use anyhow::Result;
 use async_trait::async_trait;
 use openab_core::adapter::{ChannelRef, ChatAdapter, MessageRef, ToolCallProgress};
 use openab_gateway::schema::{Content, GatewayReply, ReplyChannel};
@@ -67,43 +67,6 @@ impl UnifiedGatewayAdapter {
                     .await;
                 }
             }
-            #[cfg(feature = "feishu")]
-            "feishu" => {
-                if let Some(ref feishu) = self.gw_state.feishu {
-                    openab_gateway::adapters::feishu::handle_reply(
-                        reply,
-                        feishu,
-                        &self.gw_state.event_tx,
-                    )
-                    .await;
-                }
-            }
-            #[cfg(feature = "googlechat")]
-            "googlechat" => {
-                if let Some(ref gc) = self.gw_state.google_chat {
-                    if reply.command.is_none() {
-                        return gc
-                            .deliver_message(reply)
-                            .await
-                            .map(Some)
-                            .map_err(anyhow::Error::msg);
-                    }
-                    gc.handle_reply(reply, &self.gw_state.event_tx).await;
-                } else if reply.command.is_none() {
-                    return Err(anyhow!("googlechat adapter is not configured"));
-                } else {
-                    tracing::warn!(
-                        command = ?reply.command.as_deref(),
-                        "googlechat command dropped: adapter is not configured"
-                    );
-                }
-            }
-            #[cfg(feature = "wecom")]
-            "wecom" => {
-                if let Some(ref wecom) = self.gw_state.wecom {
-                    wecom.handle_reply(reply, &self.gw_state.event_tx).await;
-                }
-            }
             #[cfg(feature = "lineworks")]
             "lineworks" => {
                 if let Some(ref lineworks) = self.gw_state.lineworks {
@@ -118,17 +81,6 @@ impl UnifiedGatewayAdapter {
                             "lineworks reply delivery failed — reply lost"
                         );
                     }
-                }
-            }
-            #[cfg(feature = "teams")]
-            "teams" => {
-                if let Some(ref teams) = self.gw_state.teams {
-                    openab_gateway::adapters::teams::handle_reply(
-                        reply,
-                        teams,
-                        &self.gw_state.teams_service_urls,
-                    )
-                    .await;
                 }
             }
             #[cfg(feature = "acp")]
@@ -308,33 +260,6 @@ impl ChatAdapter for UnifiedGatewayAdapter {
 mod tests {
     use super::*;
     use tokio::sync::broadcast;
-
-    #[cfg(feature = "googlechat")]
-    #[tokio::test]
-    async fn googlechat_send_failure_propagates_in_unified_mode() {
-        use openab_gateway::adapters::googlechat::GoogleChatAdapter;
-        let (event_tx, _event_rx) = broadcast::channel(4);
-        let mut state = AppState::test_default(event_tx);
-        // No credential source: delivery fails before any network access.
-        state.google_chat = Some(GoogleChatAdapter::new(None, None, None));
-        let adapter = UnifiedGatewayAdapter::new(Arc::new(state));
-        let channel = ChannelRef {
-            platform: "googlechat".into(),
-            channel_id: "spaces/TEST".into(),
-            thread_id: None,
-            parent_id: None,
-            origin_event_id: Some("evt_test".into()),
-        };
-
-        let err = adapter
-            .send_message(&channel, "hello")
-            .await
-            .expect_err("unified mode must not synthesize success after delivery failure");
-        assert!(
-            err.to_string().contains("no credentials configured"),
-            "{err}"
-        );
-    }
 
     /// Core's tool progress and keepalive, through the real reply path into the ACP server's
     /// reply sink: the wire shape (command, JSON body, `reply_to` fence) is what the gateway

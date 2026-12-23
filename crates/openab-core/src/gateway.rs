@@ -22,9 +22,7 @@ const ACKED_GATEWAY_REPLY_TIMEOUT_SECS: u64 = 35;
 /// so core can observe edit success or failure (used to gate the per-edit
 /// response-wait below).
 ///
-/// Today only Feishu does, because it is the only adapter with a known
-/// per-message edit cap (errcode 230072) that requires core-side recovery, and
-/// the only one wired to ack edits.
+/// No current adapter requires this (Feishu was removed in 0.11.0, #1796).
 ///
 /// NOTE: this gates the `edit_message` response-wait only. `delete_message` is
 /// unconditionally fire-and-forget (the recovery path sends fresh content
@@ -37,7 +35,7 @@ const ACKED_GATEWAY_REPLY_TIMEOUT_SECS: u64 = 35;
 /// lands, replace this allowlist with a negotiated capability flag. Any new
 /// adapter that wires request/response for edits MUST be added here, or its
 /// edit failures stay invisible to core (silent failure mode).
-const EDIT_RESPONSE_PLATFORMS: &[&str] = &["feishu"];
+const EDIT_RESPONSE_PLATFORMS: &[&str] = &[];
 
 /// Whether `platform` acknowledges `edit_message` with a `GatewayResponse`.
 /// See `EDIT_RESPONSE_PLATFORMS`.
@@ -47,9 +45,9 @@ fn platform_acks_writes(platform: &str) -> bool {
 
 /// Platforms whose gateway adapters acknowledge normal send replies with a
 /// `GatewayResponse`. This capability is independent of cosmetic streaming:
-/// Google Chat is send-once, but its adapter reports API/auth failures and core
-/// must retain the request id to observe them.
-const REPLY_RESPONSE_PLATFORMS: &[&str] = &["googlechat"];
+/// a send-once adapter that reports API/auth failures needs core to retain the
+/// request id to observe them.
+const REPLY_RESPONSE_PLATFORMS: &[&str] = &[];
 
 fn platform_acks_replies(platform: &str) -> bool {
     REPLY_RESPONSE_PLATFORMS.contains(&platform)
@@ -68,14 +66,11 @@ fn reply_requires_ack(platform: &str, streaming: bool) -> bool {
 /// text. Without a usable edit path, those updates become duplicate messages:
 ///
 /// - `line` / `lineworks`: no message-edit API.
-/// - `googlechat`: editing requires a real message resource name, but unified
-///   fallback IDs are synthetic; its per-space quota also makes rapid edits
-///   unsuitable. See <https://developers.google.com/workspace/chat/limits>.
 ///
 /// NOTE: like `EDIT_RESPONSE_PLATFORMS`, this is platform identity standing in
 /// for a capability. Replace it with a negotiated capability when available;
 /// until then, add every platform that cannot support cosmetic edits here.
-const NON_STREAMING_PLATFORMS: &[&str] = &["line", "lineworks", "googlechat"];
+const NON_STREAMING_PLATFORMS: &[&str] = &["line", "lineworks"];
 
 /// Whether cosmetic streaming (placeholder + in-place edits) is possible on
 /// `platform`. See `NON_STREAMING_PLATFORMS`. `pub(crate)` so the shared
@@ -749,13 +744,13 @@ impl ChatAdapter for GatewayAdapter {
 
     async fn edit_message(&self, msg: &MessageRef, content: &str) -> Result<()> {
         // Use a short request/response cycle so we can react to platform-level
-        // edit failures (e.g. Feishu's 20-edits-per-message cap, errcode 230072).
+        // edit failures (e.g. platform per-message edit caps).
         // Without this, edit_message was fire-and-forget and core never saw cap
         // signals — cosmetic streaming would keep flushing forever and the final
         // edit fallback to send_message could not trigger.
         //
         // Scope intentionally limited to platforms that ack writes (see
-        // EDIT_RESPONSE_PLATFORMS). Other adapters (LINE, Teams, Slack, Discord,
+        // EDIT_RESPONSE_PLATFORMS). Other adapters (LINE, Slack, Discord,
         // …) keep the original fire-and-forget path so cosmetic streaming on
         // those platforms does not pay a response-wait penalty per flush.
         const EDIT_RESPONSE_TIMEOUT_MS: u64 = 800;
@@ -813,7 +808,7 @@ impl ChatAdapter for GatewayAdapter {
                     Ok(())
                 }
                 Err(_) => {
-                    // Timeout — feishu didn't respond within the window
+                    // Timeout — adapter didn't respond within the window
                     // (probably a slow API). Treat as success to avoid
                     // false-positive ❌; the cap-reached path already short-
                     // circuits much faster (gateway returns immediately).
@@ -822,15 +817,15 @@ impl ChatAdapter for GatewayAdapter {
                 }
             }
         } else {
-            // Non-feishu (or non-streaming): fire-and-forget, no added latency.
+            // Non-acking (or non-streaming): fire-and-forget, no added latency.
             Ok(())
         }
     }
 
     /// Override default delete_message (which falls back to edit-to-zero-width)
-    /// so platforms with native delete APIs (e.g. Feishu DELETE /im/v1/messages/{id})
-    /// can perform real deletions. Critical for the streaming-edit-cap recovery
-    /// path: when Feishu's 20-edits-per-message cap is hit and we send full
+    /// so platforms with native delete APIs can perform real deletions.
+    /// Critical for the streaming-edit-cap recovery path: when a platform's
+    /// edit cap is hit and we send full
     /// content as a fresh message, we need to remove the half-edited placeholder
     /// to avoid duplicated content. The default zero-width-edit fallback would
     /// itself fail on a cap-reached message, leaving the placeholder visible.
@@ -1250,7 +1245,7 @@ pub async fn run_gateway_adapter(
                                     }
 
                                     // Slash command interception for gateway platforms
-                                    // (Feishu/LINE/Telegram don't have native slash commands)
+                                    // (LINE/Telegram don't have native slash commands)
                                     // Use fire-and-forget send — slash command responses don't
                                     // need message_id for streaming edits.
                                     let trimmed = prompt.trim();
@@ -1765,18 +1760,7 @@ mod tests {
     }
 
     #[test]
-    fn googlechat_rate_limit_forces_send_once() {
-        // Google Chat has an edit API, but the unified adapter's synthetic
-        // message id is not a valid resource name, so patch returns 400
-        // INVALID_ARGUMENT; the documented 1 write/sec-per-space quota further
-        // constrains high-frequency editing. Force send-once.
-        assert!(!platform_supports_streaming("googlechat"));
-    }
-
-    #[test]
-    fn googlechat_send_once_still_requires_delivery_ack() {
-        assert!(platform_acks_replies("googlechat"));
-        assert!(reply_requires_ack("googlechat", false));
+    fn send_once_non_ack_platform_and_streaming_ack_behavior() {
         assert!(!reply_requires_ack("line", false));
         // Preserve legacy behavior: streaming adapters still carry request IDs.
         assert!(reply_requires_ack("discord", true));
@@ -1790,15 +1774,15 @@ mod tests {
             success: false,
             thread_id: None,
             message_id: None,
-            error: Some("googlechat API returned 403".into()),
+            error: Some("gateway API returned 403".into()),
         })
         .expect_err("success=false must reach core as Err");
-        assert!(err.to_string().contains("googlechat API returned 403"));
+        assert!(err.to_string().contains("gateway API returned 403"));
     }
 
     #[test]
     fn editable_platforms_still_allow_streaming() {
-        for platform in ["telegram", "slack", "discord", "feishu", "teams", "wecom"] {
+        for platform in ["telegram", "slack", "discord"] {
             assert!(
                 platform_supports_streaming(platform),
                 "{platform} should still support streaming",
