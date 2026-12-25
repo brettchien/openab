@@ -66,6 +66,13 @@ pub trait CapabilitySource: Send + Sync {
     /// do not shrink a catalog you have already published.
     fn tools(&self, ctx: Option<&SessionCtx>) -> Vec<Tool>;
 
+    /// Optional warm-up before a discovery round. A source whose catalog is
+    /// filled lazily (e.g. a tunnel that publishes nothing until its first
+    /// `tools/list` returns) can use this to wait, bounded, for that first
+    /// fetch so the first `search_capabilities` after a (re)connect is not
+    /// empty. Default: no-op. Must never fail discovery.
+    async fn prime(&self, _ctx: Option<&SessionCtx>) {}
+
     /// Execute one tool. Returns `(payload, is_error)` mirroring the MCP
     /// `CallToolResult` split the meta-tool dispatcher uses.
     async fn call(

@@ -58,6 +58,11 @@ use openab_mcp::mcp::sources::{CapabilitySource, SessionCtx};
 use openab_mcp::rmcp::model::Tool;
 use serde_json::{json, Map, Value};
 
+/// Upper bound on how long a discovery round waits for a cold server's first `tools/list` (see
+/// `prime`). Short: it only bridges one round trip over the browser tunnel.
+const PRIME_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+const PRIME_POLL: std::time::Duration = std::time::Duration::from_millis(25);
+
 /// Facade capability source backed by MCP-over-ACP tunnels to client-declared
 /// MCP servers.
 pub struct AcpTunnelSource {
@@ -287,6 +292,28 @@ impl AcpTunnelSource {
         });
     }
 
+    /// Attached servers that resolve to a live connection but have never been discovered on this
+    /// channel: the cold-start set [`CapabilitySource::prime`] waits on.
+    fn cold_servers(&self, channel_id: &str) -> Vec<String> {
+        let discovered = self.discovered(channel_id);
+        self.tunnel
+            .attached_server_names(channel_id)
+            .into_iter()
+            .filter(|name| {
+                !discovered.contains_key(name)
+                    && self.tunnel.resolve_by_name(channel_id, name).is_some()
+            })
+            .collect()
+    }
+
+    /// Whether a discovery fetch is still running for any of `names` on this channel.
+    fn any_in_flight(&self, channel_id: &str, names: &[String]) -> bool {
+        let inflight = self.inflight.lock().unwrap_or_else(|e| e.into_inner());
+        names
+            .iter()
+            .any(|name| inflight.contains(&(channel_id.to_string(), name.clone())))
+    }
+
     /// This channel's discovered tool sets, `declared_name -> discovered`, in a **sorted** map so
     /// the catalog built from it does not vary with `HashMap` iteration order.
     fn discovered(&self, channel_id: &str) -> BTreeMap<String, Discovered> {
@@ -356,9 +383,10 @@ impl CapabilitySource for AcpTunnelSource {
     /// COLD START (§6.3, unchanged by D-29): with no seed, an attached server
     /// publishes nothing until its first `tools/list` returns. Discovery is
     /// *pull*-triggered — an attached server with no cache entry gets a
-    /// background `tools/list` fetch kicked off here, and its real set appears on
-    /// the next discovery round. The facade re-reads the catalog on every call,
-    /// so one round of staleness is the whole cost, and it avoids threading an
+    /// background `tools/list` fetch kicked off here. On its own that would leave the
+    /// first discovery round empty; the facade avoids this by calling
+    /// [`CapabilitySource::prime`] first, which waits (bounded) for that fetch, so the
+    /// real set is already in this round. Pull-triggering still avoids threading an
     /// attach hook from the gateway (which owns attach) into the root.
     fn tools(&self, ctx: Option<&SessionCtx>) -> Vec<Tool> {
         // Anonymous clients never reach here in practice (`requires_session`), and
@@ -400,6 +428,40 @@ impl CapabilitySource for AcpTunnelSource {
         // Unfiltered: with the allowlist gone, every tool the server published is admitted — under
         // the advertised name `call()` will route by.
         sorted(catalog(&discovered).into_iter().map(|entry| entry.tool))
+    }
+
+    /// COLD START wait (§6.3): the first discovery round after a server attaches has no cache
+    /// entry for it, so `tools()` alone would publish nothing and the agent's first
+    /// `search_capabilities` after a (re)connect comes back empty. Kick the fetch through `tools()`
+    /// and wait, bounded by [`PRIME_TIMEOUT`], until the fetches for every attached-but-never-
+    /// discovered server have finished. Reconnect refreshes are not awaited: they keep serving the
+    /// cached set (no shrink), so nothing is missing from the catalog meanwhile. A failed fetch
+    /// costs one round trip, a hung one at most the timeout; discovery itself never fails.
+    async fn prime(&self, ctx: Option<&SessionCtx>) {
+        let Some(ctx) = ctx else {
+            return;
+        };
+        let cold = self.cold_servers(&ctx.channel_id);
+        if cold.is_empty() {
+            return;
+        }
+        // tools() inserts the in-flight key synchronously (spawn_discovery), so the wait below
+        // sees every fetch it started. Wait on IN-FLIGHT, not on the cache: a failed fetch never
+        // writes the cache but always clears its in-flight key, so failure costs one round trip,
+        // not the whole timeout, and does not repeat a 2 s stall on every later search.
+        let _ = self.tools(Some(ctx));
+        let deadline = tokio::time::Instant::now() + PRIME_TIMEOUT;
+        while self.any_in_flight(&ctx.channel_id, &cold) {
+            if tokio::time::Instant::now() >= deadline {
+                tracing::debug!(
+                    channel = %ctx.channel_id,
+                    servers = ?cold,
+                    "facade discovery: first tools/list still in flight after PRIME_TIMEOUT; serving what is cached"
+                );
+                return;
+            }
+            tokio::time::sleep(PRIME_POLL).await;
+        }
     }
 
     async fn call(
@@ -786,6 +848,76 @@ mod tests {
             src.tools(Some(&ctx())).is_empty(),
             "attached but not yet discovered: nothing to advertise until tools/list is fetched"
         );
+    }
+
+    #[tokio::test]
+    async fn prime_makes_the_first_discovery_round_complete() {
+        // The facade calls prime() before reading tools(): the first search after a (re)connect
+        // must already carry the attached server's catalog instead of an empty list.
+        let tunnel = FakeTunnel::with(&[("katashiro", "uuid-abc")]);
+        tunnel.set_tools_list(&["katashiro.tabs", "katashiro.navigate"]);
+        let src = AcpTunnelSource::new(tunnel.clone());
+
+        src.prime(Some(&ctx())).await;
+        let names: Vec<String> =
+            src.tools(Some(&ctx())).iter().map(|t| t.name.to_string()).collect();
+        assert_eq!(names, ["katashiro.navigate", "katashiro.tabs"]);
+    }
+
+    #[tokio::test]
+    async fn prime_returns_as_soon_as_a_failed_first_fetch_ends() {
+        // A failed tools/list never writes the cache but does clear its in-flight key, so prime
+        // must return after that one round trip, not wait out PRIME_TIMEOUT (and not repeat a
+        // full stall on every later search).
+        let tunnel = FakeTunnel::with(&[("katashiro", "uuid-abc")]);
+        tunnel.fail_tools_list();
+        let src = AcpTunnelSource::new(tunnel.clone());
+
+        for _ in 0..2 {
+            let started = std::time::Instant::now();
+            src.prime(Some(&ctx())).await;
+            assert!(
+                started.elapsed() < std::time::Duration::from_millis(500),
+                "a failed fetch must cost one round trip, took {:?}",
+                started.elapsed()
+            );
+        }
+        assert!(src.tools(Some(&ctx())).is_empty());
+    }
+
+    #[tokio::test]
+    async fn prime_does_not_wait_on_a_reconnect_refresh() {
+        // After a reconnect the cached catalog keeps being served (§6.3 no-shrink); the refresh is
+        // not a cold start, so prime must not block on it even if the refetch would fail.
+        let tunnel = FakeTunnel::with(&[("katashiro", "uuid-1")]);
+        tunnel.set_tools_list(&["katashiro.tabs"]);
+        let src = AcpTunnelSource::new(tunnel.clone());
+        let _ = src.tools(Some(&ctx()));
+        settle().await;
+
+        tunnel.reattach_as("katashiro", "uuid-2");
+        tunnel.fail_tools_list();
+        let started = std::time::Instant::now();
+        src.prime(Some(&ctx())).await;
+        assert!(started.elapsed() < std::time::Duration::from_millis(100));
+        let names: Vec<String> =
+            src.tools(Some(&ctx())).iter().map(|t| t.name.to_string()).collect();
+        assert_eq!(names, ["katashiro.tabs"], "the cached catalog is still served");
+    }
+
+    #[tokio::test]
+    async fn prime_returns_at_once_when_nothing_is_cold() {
+        // Already discovered (or nothing attached): no waiting on the hot path.
+        let tunnel = FakeTunnel::with(&[("katashiro", "uuid-abc")]);
+        tunnel.set_tools_list(&["katashiro.tabs"]);
+        let src = AcpTunnelSource::new(tunnel.clone());
+        let _ = src.tools(Some(&ctx()));
+        settle().await;
+
+        let started = std::time::Instant::now();
+        src.prime(Some(&ctx())).await;
+        src.prime(None).await;
+        assert!(started.elapsed() < std::time::Duration::from_millis(100));
     }
 
     #[tokio::test]

@@ -182,6 +182,11 @@ impl McpFacade {
         ctx: Option<&SessionCtx>,
     ) -> Result<Value> {
         let query = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
+        // Cold start: let lazily-filled sources finish their first fetch
+        // (bounded inside each source) so this round is not empty.
+        for source in self.visible_sources(ctx) {
+            source.prime(ctx).await;
+        }
         let (capabilities, unavailable) = collect_capabilities(&self.manager).await;
         let mut entries: Vec<Value> = capabilities
             .iter()
@@ -606,6 +611,58 @@ mod tests {
             vec![std::sync::Arc::new(EchoSource { session_bound })],
             super::SessionTokens::new(),
         )
+    }
+
+    /// A lazily-filled source: publishes nothing until `prime` has run.
+    struct LazySource {
+        primed: std::sync::atomic::AtomicBool,
+    }
+
+    #[async_trait::async_trait]
+    impl super::CapabilitySource for LazySource {
+        fn provider(&self) -> &str {
+            "lazy"
+        }
+        fn tools(&self, _ctx: Option<&super::SessionCtx>) -> Vec<Tool> {
+            if self.primed.load(std::sync::atomic::Ordering::SeqCst) {
+                vec![tool_with("lazy_tabs", "List tabs", json!({ "type": "object" }))]
+            } else {
+                Vec::new()
+            }
+        }
+        async fn prime(&self, _ctx: Option<&super::SessionCtx>) {
+            self.primed.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        async fn call(
+            &self,
+            _ctx: Option<&super::SessionCtx>,
+            _tool: &str,
+            _args: &Map<String, Value>,
+        ) -> Result<(Value, bool)> {
+            Ok((json!({}), false))
+        }
+    }
+
+    #[tokio::test]
+    async fn search_primes_lazy_sources_before_the_first_round() {
+        // The first search must already see a lazily-filled source's tools (cold start).
+        let facade = McpFacade::with_sources(
+            McpRuntimeManager::from_config(McpConfig::default()),
+            vec![std::sync::Arc::new(LazySource {
+                primed: std::sync::atomic::AtomicBool::new(false),
+            })],
+            super::SessionTokens::new(),
+        );
+        let mut args = Map::new();
+        args.insert("query".into(), json!("tab"));
+        let v = facade.search_capabilities(&args, None).await.unwrap();
+        let names: Vec<&str> = v["capabilities"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|c| c["name"].as_str())
+            .collect();
+        assert_eq!(names, ["lazy_tabs"], "{v}");
     }
 
     #[tokio::test]
