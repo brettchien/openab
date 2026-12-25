@@ -569,6 +569,13 @@ pub trait ChatAdapter: Send + Sync + 'static {
         Ok(())
     }
 
+    /// Deliver the session's context-window usage (ACP `usage_update`: `used` of `size` tokens),
+    /// so a client can show how full the context is. Only called for the `acp` platform.
+    /// Advisory, like tool progress. Default: no-op.
+    async fn send_usage(&self, _channel: &ChannelRef, _used: u64, _size: u64) -> Result<()> {
+        Ok(())
+    }
+
     /// Whether this platform renders Markdown tables natively. When `true`, the
     /// router skips the `convert_tables` pre-pass (which rewrites tables into
     /// code blocks / bullet lists for platforms that cannot render them) and
@@ -1261,6 +1268,13 @@ impl AdapterRouter {
                                 }
                                 AcpEvent::ConfigUpdate { options } => {
                                     conn.config_options = options;
+                                }
+                                AcpEvent::Usage { used, size } if platform_is_acp => {
+                                    if let Err(e) =
+                                        adapter.send_usage(&thread_channel, used, size).await
+                                    {
+                                        tracing::debug!(error = %e, "usage delivery failed");
+                                    }
                                 }
                                 _ => {}
                             }

@@ -499,7 +499,7 @@ fn accept_acp_servers(servers: Vec<AcpMcpServer>) -> Result<Vec<AcpMcpServer>, S
 pub enum ReplyChunk {
     /// Incremental text snapshot (full text so far)
     Text(String),
-    /// A complete ACP `session/update` body (`tool_call` / `tool_call_update`) to forward
+    /// A complete ACP `session/update` body (`tool_call` / `tool_call_update` / `usage_update`) to forward
     /// as-is. Carries no answer text, so it never moves the text delta cursor.
     Update(Value),
     /// Core's liveness tick: the turn is still running (agent alive but silent). Resets the
@@ -3005,6 +3005,15 @@ pub async fn handle_reply(reply: &GatewayReply, registry: &AcpReplyRegistry) {
                 ),
             }
         }
+        Some("usage_update") => {
+            // The session's context-window usage. Like tool progress, the sink stays registered.
+            match usage_update(&full_text) {
+                Some(update) => {
+                    let _ = tx.send(ReplyChunk::Update(update));
+                }
+                None => debug!(channel = key, "ACP dropping malformed usage update"),
+            }
+        }
         Some("keepalive") => {
             let _ = tx.send(ReplyChunk::Keepalive);
         }
@@ -3013,6 +3022,16 @@ pub async fn handle_reply(reply: &GatewayReply, registry: &AcpReplyRegistry) {
         }
         _ => {}
     }
+}
+
+/// Turn a core usage payload (`{"used": n, "size": n}`, non-negative integers) into an ACP
+/// `usage_update` `update` object. Only `used` and `size` are copied (no cost). `None` when either
+/// is missing or not an unsigned integer.
+fn usage_update(payload: &str) -> Option<Value> {
+    let p: Value = serde_json::from_str(payload).ok()?;
+    let used = p.get("used")?.as_u64()?;
+    let size = p.get("size")?.as_u64()?;
+    Some(json!({ "sessionUpdate": "usage_update", "used": used, "size": size }))
 }
 
 /// Turn a core tool-progress payload (`{toolCallId, title?, status, kind?, name?,
@@ -3197,6 +3216,20 @@ mod acp_conformance {
                 "sessionId": "sess_00000000-0000-0000-0000-000000000000",
                 "update": update,
             }));
+        }
+    }
+
+    #[test]
+    fn usage_update_session_update() {
+        // mirror of the ReplyChunk::Update arm, fed by usage_update (core's usage_reply payload)
+        let update = super::usage_update(r#"{"used":123456,"size":200000}"#).expect("valid usage");
+        assert_eq!(update, json!({ "sessionUpdate": "usage_update", "used": 123456, "size": 200000 }));
+        conforms::<sc::SessionNotification>(json!({
+            "sessionId": "sess_00000000-0000-0000-0000-000000000000",
+            "update": update,
+        }));
+        for bad in [r#"{"used":1}"#, r#"{"used":-1,"size":2}"#, r#"{"used":"1","size":2}"#, "nope"] {
+            assert!(super::usage_update(bad).is_none(), "{bad}");
         }
     }
 
