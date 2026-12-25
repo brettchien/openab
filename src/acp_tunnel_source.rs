@@ -58,6 +58,11 @@ use openab_mcp::mcp::sources::{CapabilitySource, SessionCtx};
 use openab_mcp::rmcp::model::Tool;
 use serde_json::{json, Map, Value};
 
+/// Upper bound on how long a discovery round waits for a cold server's first `tools/list` (see
+/// `prime`). Short: it only bridges one round trip over the browser tunnel.
+const PRIME_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+const PRIME_POLL: std::time::Duration = std::time::Duration::from_millis(25);
+
 /// Facade capability source backed by MCP-over-ACP tunnels to client-declared
 /// MCP servers.
 pub struct AcpTunnelSource {
@@ -287,6 +292,20 @@ impl AcpTunnelSource {
         });
     }
 
+    /// Attached servers that resolve to a live connection but have never been discovered on this
+    /// channel: the cold-start set [`CapabilitySource::prime`] waits on.
+    fn cold_servers(&self, channel_id: &str) -> Vec<String> {
+        let discovered = self.discovered(channel_id);
+        self.tunnel
+            .attached_server_names(channel_id)
+            .into_iter()
+            .filter(|name| {
+                !discovered.contains_key(name)
+                    && self.tunnel.resolve_by_name(channel_id, name).is_some()
+            })
+            .collect()
+    }
+
     /// This channel's discovered tool sets, `declared_name -> discovered`, in a **sorted** map so
     /// the catalog built from it does not vary with `HashMap` iteration order.
     fn discovered(&self, channel_id: &str) -> BTreeMap<String, Discovered> {
@@ -400,6 +419,30 @@ impl CapabilitySource for AcpTunnelSource {
         // Unfiltered: with the allowlist gone, every tool the server published is admitted — under
         // the advertised name `call()` will route by.
         sorted(catalog(&discovered).into_iter().map(|entry| entry.tool))
+    }
+
+    /// COLD START wait (§6.3): the first discovery round after a server attaches has no cache
+    /// entry for it, so `tools()` alone would publish nothing and the agent's first
+    /// `search_capabilities` after a (re)connect comes back empty. Kick the fetch through `tools()`
+    /// and wait, bounded by [`PRIME_TIMEOUT`], until every attached-but-never-discovered server has
+    /// landed in the cache. Reconnect refreshes are not awaited: they keep serving the cached set
+    /// (no shrink), so nothing is missing from the catalog meanwhile. A failed or slow fetch only
+    /// costs the timeout; discovery itself never fails.
+    async fn prime(&self, ctx: Option<&SessionCtx>) {
+        let Some(ctx) = ctx else {
+            return;
+        };
+        if self.cold_servers(&ctx.channel_id).is_empty() {
+            return;
+        }
+        let _ = self.tools(Some(ctx));
+        let deadline = tokio::time::Instant::now() + PRIME_TIMEOUT;
+        while tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(PRIME_POLL).await;
+            if self.cold_servers(&ctx.channel_id).is_empty() {
+                return;
+            }
+        }
     }
 
     async fn call(
@@ -786,6 +829,49 @@ mod tests {
             src.tools(Some(&ctx())).is_empty(),
             "attached but not yet discovered: nothing to advertise until tools/list is fetched"
         );
+    }
+
+    #[tokio::test]
+    async fn prime_makes_the_first_discovery_round_complete() {
+        // The facade calls prime() before reading tools(): the first search after a (re)connect
+        // must already carry the attached server's catalog instead of an empty list.
+        let tunnel = FakeTunnel::with(&[("katashiro", "uuid-abc")]);
+        tunnel.set_tools_list(&["katashiro.tabs", "katashiro.navigate"]);
+        let src = AcpTunnelSource::new(tunnel.clone());
+
+        src.prime(Some(&ctx())).await;
+        let names: Vec<String> =
+            src.tools(Some(&ctx())).iter().map(|t| t.name.to_string()).collect();
+        assert_eq!(names, ["katashiro.navigate", "katashiro.tabs"]);
+    }
+
+    #[tokio::test]
+    async fn prime_is_bounded_when_the_first_fetch_fails() {
+        // A failing tools/list must not hang discovery: prime gives up after PRIME_TIMEOUT and the
+        // round proceeds with whatever is cached (nothing, here).
+        let tunnel = FakeTunnel::with(&[("katashiro", "uuid-abc")]);
+        tunnel.fail_tools_list();
+        let src = AcpTunnelSource::new(tunnel.clone());
+
+        let started = std::time::Instant::now();
+        src.prime(Some(&ctx())).await;
+        assert!(started.elapsed() < super::PRIME_TIMEOUT + std::time::Duration::from_secs(1));
+        assert!(src.tools(Some(&ctx())).is_empty());
+    }
+
+    #[tokio::test]
+    async fn prime_returns_at_once_when_nothing_is_cold() {
+        // Already discovered (or nothing attached): no waiting on the hot path.
+        let tunnel = FakeTunnel::with(&[("katashiro", "uuid-abc")]);
+        tunnel.set_tools_list(&["katashiro.tabs"]);
+        let src = AcpTunnelSource::new(tunnel.clone());
+        let _ = src.tools(Some(&ctx()));
+        settle().await;
+
+        let started = std::time::Instant::now();
+        src.prime(Some(&ctx())).await;
+        src.prime(None).await;
+        assert!(started.elapsed() < std::time::Duration::from_millis(100));
     }
 
     #[tokio::test]

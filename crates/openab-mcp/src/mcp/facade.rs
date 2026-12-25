@@ -182,6 +182,11 @@ impl McpFacade {
         ctx: Option<&SessionCtx>,
     ) -> Result<Value> {
         let query = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
+        // Cold start: let lazily-filled sources finish their first fetch
+        // (bounded inside each source) so this round is not empty.
+        for source in self.visible_sources(ctx) {
+            source.prime(ctx).await;
+        }
         let (capabilities, unavailable) = collect_capabilities(&self.manager).await;
         let mut entries: Vec<Value> = capabilities
             .iter()
