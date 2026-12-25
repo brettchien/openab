@@ -547,6 +547,12 @@ fn keepalive_reply(channel: &ChannelRef) -> GatewayReply {
     turn_reply(channel, "text", String::new(), "keepalive")
 }
 
+/// The session's context-window usage as a `usage_update` command reply (`{"used","size"}`).
+fn usage_reply(channel: &ChannelRef, used: u64, size: u64) -> GatewayReply {
+    let body = serde_json::json!({ "used": used, "size": size });
+    turn_reply(channel, "json", body.to_string(), "usage_update")
+}
+
 /// A mid-turn command reply on `channel`, carrying the turn's event id as `reply_to`.
 fn turn_reply(channel: &ChannelRef, content_type: &str, text: String, command: &str) -> GatewayReply {
     GatewayReply {
@@ -738,6 +744,13 @@ impl ChatAdapter for GatewayAdapter {
 
     async fn send_keepalive(&self, channel: &ChannelRef) -> Result<()> {
         let json = serde_json::to_string(&keepalive_reply(channel))?;
+        self.ws_tx.lock().await.send(Message::Text(json)).await?;
+        Ok(())
+    }
+
+    async fn send_usage(&self, channel: &ChannelRef, used: u64, size: u64) -> Result<()> {
+        // Fire-and-forget, like tool progress.
+        let json = serde_json::to_string(&usage_reply(channel, used, size))?;
         self.ws_tx.lock().await.send(Message::Text(json)).await?;
         Ok(())
     }

@@ -409,6 +409,12 @@ pub enum AcpEvent {
         options: Vec<ConfigOption>,
     },
     Status,
+    /// ACP `usage_update`: the session's context window — tokens `used` of `size`. Carries no
+    /// cost: the agent's figure is an API-price estimate, not what a subscription pays.
+    Usage {
+        used: u64,
+        size: u64,
+    },
 }
 
 /// What a tool event says about the tool itself, beyond its title: enough for a client to pick a
@@ -595,6 +601,11 @@ pub fn classify_notification(msg: &JsonRpcMessage) -> Option<AcpEvent> {
             }
         }
         "plan" => Some(AcpEvent::Status),
+        "usage_update" => {
+            let used = update.get("used")?.as_u64()?;
+            let size = update.get("size")?.as_u64()?;
+            Some(AcpEvent::Usage { used, size })
+        }
         "config_option_update" => {
             let options = parse_config_options(update);
             Some(AcpEvent::ConfigUpdate { options })
@@ -607,6 +618,21 @@ pub fn classify_notification(msg: &JsonRpcMessage) -> Option<AcpEvent> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn usage_update_is_classified_without_cost() {
+        let m = msg(json!({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "s",
+            "update": {"sessionUpdate": "usage_update", "used": 123456, "size": 200000,
+                "cost": {"amount": 1.5, "currency": "USD"}}}}));
+        match classify_notification(&m) {
+            Some(AcpEvent::Usage { used, size }) => assert_eq!((used, size), (123456, 200000)),
+            _ => panic!("expected Usage"),
+        }
+        // Malformed: no event.
+        let bad = msg(json!({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "s",
+            "update": {"sessionUpdate": "usage_update", "used": "lots", "size": 200000}}}));
+        assert!(classify_notification(&bad).is_none());
+    }
 
     fn msg(v: Value) -> JsonRpcMessage {
         serde_json::from_value(v).unwrap()
