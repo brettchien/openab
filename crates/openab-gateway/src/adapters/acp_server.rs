@@ -2965,8 +2965,14 @@ pub async fn handle_reply(reply: &GatewayReply, registry: &AcpReplyRegistry) {
                 );
                 sink.tx.clone()
             }
-            Some(_) => {
-                debug!(channel = key, "ACP dropping stale reply from a superseded turn");
+            Some(sink) => {
+                debug!(
+                    channel = key,
+                    command = reply.command.as_deref().unwrap_or("send_message"),
+                    from_turn = %reply.reply_to,
+                    active_turn = %sink.turn_id,
+                    "ACP dropping stale reply from a superseded turn"
+                );
                 return;
             }
             None => return,
