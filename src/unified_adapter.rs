@@ -213,6 +213,16 @@ impl ChatAdapter for UnifiedGatewayAdapter {
         Ok(())
     }
 
+    async fn send_usage(&self, channel: &ChannelRef, used: u64, size: u64) -> Result<()> {
+        // The session's context-window fill, same wire shape as GatewayAdapter::send_usage. Without
+        // this override the trait default drops it, so a unified-mode ACP client never sees it.
+        let body = serde_json::json!({ "used": used, "size": size }).to_string();
+        let mut reply = self.build_reply(channel, &body, Some("usage_update"), None);
+        reply.content.content_type = "json".into();
+        let _ = self.dispatch_reply(&reply).await?;
+        Ok(())
+    }
+
     async fn send_message_with_reply(
         &self,
         channel: &ChannelRef,
@@ -316,9 +326,18 @@ mod tests {
 
         adapter.send_keepalive(&channel).await.unwrap();
         assert!(matches!(rx.try_recv(), Ok(ReplyChunk::Keepalive)));
+
+        adapter.send_usage(&channel, 51_978, 1_000_000).await.unwrap();
+        match rx.try_recv() {
+            Ok(ReplyChunk::Update(u)) => assert_eq!(
+                u,
+                serde_json::json!({ "sessionUpdate": "usage_update", "used": 51_978, "size": 1_000_000 })
+            ),
+            _ => panic!("usage must arrive as a usage_update session/update body"),
+        }
         assert!(
             registry.lock().unwrap().contains_key("acp_chan"),
-            "progress and keepalives must leave the turn's sink in place"
+            "progress, keepalives and usage must leave the turn's sink in place"
         );
     }
 }
